@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Summarize S1 laptop A/B run dir (raw CSVs authoritative). Usage: analyze-ab.py <run_dir>"""
-import csv, json, sys, statistics as st
+import csv, json, math, sys, statistics as st
 from pathlib import Path
 d = Path(sys.argv[1])
 def med(xs):
@@ -9,6 +9,31 @@ def med(xs):
 def f(x):
     try: return float(x)
     except: return None
+def delta(a, b, key):
+    # A RID can be reused after a sender restart. Never subtract across SSRCs.
+    if not a.get("ssrc") or a["ssrc"] != b.get("ssrc"): return None
+    x, y = f(a.get(key)), f(b.get(key))
+    if x is None or y is None or not (math.isfinite(x) and math.isfinite(y) and 0 <= x <= y): return None
+    return y - x
+
+def qlr_summary(rows):
+    sums = dict.fromkeys(("none", "cpu", "bandwidth", "other"), 0.0)
+    observed = unknown = 0.0
+    changes = None
+    for a, b in zip(rows, rows[1:]):
+        ta, tb = f(a["t_rel_s"]), f(b["t_rel_s"])
+        if ta is None or tb is None or not (math.isfinite(ta) and math.isfinite(tb) and tb > ta): continue
+        change = delta(a, b, "qlrResChanges")
+        if change is not None: changes = (changes or 0) + change
+        parts = {k: delta(a, b, f"qlrDur_{k}") for k in sums}
+        if None in parts.values():
+            unknown += tb - ta
+            continue
+        observed += tb - ta
+        for k, value in parts.items(): sums[k] += value
+    return ({k: round(v, 1) if observed else None for k, v in sums.items()} if rows else {},
+            round(observed, 1), round(unknown, 1), changes)
+
 times = {r["cond"]: r for r in csv.DictReader(open(d / "conditions-timestamps.csv", encoding="utf-8-sig"))}
 out = list(csv.DictReader(open(d / "outbound-rid-series.csv", encoding="utf-8-sig")))
 inn = list(csv.DictReader(open(d / "inbound-series.csv", encoding="utf-8-sig")))
@@ -29,12 +54,7 @@ for cond, t in times.items():
     qlr_counts = {}
     for r in rows: qlr_counts[r["qlr"] or "null"] = qlr_counts.get(r["qlr"] or "null", 0) + 1
     n = sum(qlr_counts.values()) or 1
-    dur = {}
-    if rows:
-        a, b = rows[0], rows[-1]
-        for k in ("none", "cpu", "bandwidth", "other"):
-            va, vb = f(a[f"qlrDur_{k}"]), f(b[f"qlrDur_{k}"])
-            dur[k] = round(vb - va, 1) if va is not None and vb is not None else None
+    dur, observed, unknown, changes = qlr_summary(rows)
     tot = sum(v for v in dur.values() if v) or None
     per_rid = {}
     for rid in sorted({r["rid"] for r in o}):
@@ -48,8 +68,8 @@ for cond, t in times.items():
         src_fps = [f(r["src_fps"]) for r in sr]; src_ff = [f(r["src_fps_frames"]) for r in sr]
         sent_rate = {}
         for a, b in zip(rows, rows[1:]):
-            fa, fb, ta, tb = f(a["framesSent"]), f(b["framesSent"]), f(a["t_rel_s"]), f(b["t_rel_s"])
-            if None not in (fa, fb, ta, tb) and tb > ta: sent_rate[b["t_rel_s"]] = round((fb - fa) / (tb - ta), 1)
+            df, ta, tb = delta(a, b, "framesSent"), f(a["t_rel_s"]), f(b["t_rel_s"])
+            if None not in (df, ta, tb) and tb > ta: sent_rate[b["t_rel_s"]] = round(df / (tb - ta), 1)
         low = [{"t_rel_s": f(r["t_rel_s"]), "src_fps": f(r["src_fps"]), "src_fps_frames": f(r["src_fps_frames"]), "top_sent_fps": sent_rate.get(r["t_rel_s"])}
                for r in sr if (f(r["src_fps"]) is not None and f(r["src_fps"]) < 24) or (r["t_rel_s"] in sent_rate and sent_rate[r["t_rel_s"]] < 24)]
         capture = {"n": len(sr), "sources": sorted({r["source_id"] for r in sr}),
@@ -67,9 +87,9 @@ for cond, t in times.items():
             cap = 30 if rid == top_rid else 20
             ef_all, skips = [], []
             for a, b in zip(rr, rr[1:]):
-                fa, fb, ta, tb = f(a["framesEncoded"]), f(b["framesEncoded"]), f(a["t_rel_s"]), f(b["t_rel_s"])
-                if None in (fa, fb, ta, tb) or tb <= ta: continue
-                ef = (fb - fa) / (tb - ta); ef_all.append(ef)
+                df, ta, tb = delta(a, b, "framesEncoded"), f(a["t_rel_s"]), f(b["t_rel_s"])
+                if None in (df, ta, tb) or tb <= ta: continue
+                ef = df / (tb - ta); ef_all.append(ef)
                 sv = src_at.get(b["t_rel_s"])
                 if sv is not None and ef < min(sv, cap) - 3 and b["qlr"] == "none":
                     skips.append({"t_rel_s": tb, "enc_fps": round(ef, 1), "src_fps": sv})
@@ -101,7 +121,7 @@ for cond, t in times.items():
         "hd_layer": top, "hd_sent": {"w_med": med([f(r["w"]) for r in with_dims]), "h_med": med([f(r["h"]) for r in with_dims]), "fps_med": med([f(r["fps"]) for r in with_dims]), "samples": len(rows), "samples_with_dims": len(with_dims)},
         "qlr_share_top": {k: round(v / n, 2) for k, v in qlr_counts.items()},
         "qlrDurations_delta_s": dur, "qlrDurations_share": {k: (round(v / tot, 2) if (v is not None and tot) else None) for k, v in dur.items()},
-        "qlrResChanges_delta": (lambda a, b: (f(b) - f(a)) if f(a) is not None and f(b) is not None else None)(rows[0]["qlrResChanges"], rows[-1]["qlrResChanges"]) if rows else None,
+        "qlrDurations_observed_s": observed, "qlrDurations_unknown_s": unknown, "qlrResChanges_delta": changes,
         "encoderImplementation": sorted({r["encoderImplementation"] for r in o if r["encoderImplementation"]}),
         "per_rid": per_rid, "capture_src": capture, "cpu": cpu,
         "sub_hi_rx": {"w_med": med([f(r["w"]) for r in sub]), "h_med": med([f(r["h"]) for r in sub]), "fps_med": med([f(r["fps"]) for r in sub]), "freeze_delta": (f(sub[-1]["freezeCount"]) or 0) - (f(sub[0]["freezeCount"]) or 0) if sub else None},

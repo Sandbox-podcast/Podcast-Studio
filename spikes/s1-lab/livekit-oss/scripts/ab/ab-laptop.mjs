@@ -31,6 +31,7 @@ import { join, dirname } from "node:path";
 import { tmpdir, cpus } from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { delta, summarizeCounters } from "./ab-counters.mjs";
 import { chromium } from "playwright-core";
 
 const __dir = dirname(fileURLToPath(import.meta.url));
@@ -454,10 +455,11 @@ for (const c of CONDS) {
   for (const rid of rids) {
     const rs = series.out.filter((o) => (o.rid ?? "single") === rid);
     const kbps = [];
-    for (let i = 1; i < rs.length; i++) { const dt = (rs[i].ts - rs[i - 1].ts) / 1000; if (dt > 0) kbps.push(((rs[i].bytesSent - rs[i - 1].bytesSent) * 8) / dt / 1000); }
-    const first = rs[0]?.qlrDurations, last = rs.at(-1)?.qlrDurations;
-    const dDur = {};
-    if (first && last) for (const k of Object.keys(last)) dDur[k] = r1(last[k] - (first[k] ?? 0));
+    const { keyFrames_delta, ...qlr } = summarizeCounters(rs);
+    for (let i = 1; i < rs.length; i++) {
+      const dt = (rs[i].ts - rs[i - 1].ts) / 1000, bytes = delta(rs[i - 1], rs[i], "bytesSent");
+      if (dt > 0 && bytes !== null) kbps.push((bytes * 8) / dt / 1000);
+    }
     const qc = {}; for (const o of rs) qc[o.qlr ?? "null"] = (qc[o.qlr ?? "null"] ?? 0) + 1;
     // Encoder-skip detector: encoded fps (d framesEncoded/dt) vs capture fps (media-source) on the same interval.
     // ref = min(src fps, layer cap): livekit-client 2.9.1 presets cap h180/h360 at 20 fps, top layer at 30 fps.
@@ -465,18 +467,19 @@ for (const c of CONDS) {
     const encFps = [], encMs = [], srcRef = [], skips = [];
     for (let i = 1; i < rs.length; i++) {
       const a = rs[i - 1], b = rs[i], dt = (b.ts - a.ts) / 1000;
-      if (!(dt > 0) || b.framesEncoded == null || a.framesEncoded == null) continue;
-      const df = b.framesEncoded - a.framesEncoded, ef = df / dt; encFps.push(ef);
-      if (df > 0 && b.totalEncodeTime != null && a.totalEncodeTime != null) encMs.push((1000 * (b.totalEncodeTime - a.totalEncodeTime)) / df);
+      const df = delta(a, b, "framesEncoded"), elapsed = delta(a, b, "totalEncodeTime");
+      if (!(dt > 0) || df === null) continue;
+      const ef = df / dt; encFps.push(ef);
+      if (df > 0 && elapsed !== null) encMs.push((1000 * elapsed) / df);
       const src = b.srcFpsFrames ?? b.srcFps; if (!Number.isFinite(src)) continue;
       const ref = Math.min(src, cap); srcRef.push(ref);
       if (ef < ref - 3 && b.qlr === "none") skips.push({ t_rel_s: b.tr, enc_fps: r1(ef), src_fps: r1(src), ref_fps: r1(ref) });
     }
     const enc = { layer_cap_fps: cap, top: rid === topRid, enc_fps_med: r1(med(encFps)), enc_fps_min: r1(min(encFps)),
                   src_ref_fps_med: r1(med(srcRef)), encode_ms_per_frame_med: r1(med(encMs)),
-                  keyFrames_delta: rs.length > 1 && rs.at(-1).keyFramesEncoded != null && rs[0].keyFramesEncoded != null ? rs.at(-1).keyFramesEncoded - rs[0].keyFramesEncoded : null,
+                  keyFrames_delta,
                   n_intervals: encFps.length, n_enc_lt_src_minus3_qlr_none: skips.length, samples_enc_lt_src_minus3_qlr_none: skips };
-    perRid[rid] = { n: rs.length, w_med: med(rs.map((o) => o.w)), h_med: med(rs.map((o) => o.h)), fps_med: r1(med(rs.map((o) => o.fps))), kbps_med: r1(med(kbps)), qlr_counts: qc, qlrDurations_delta_s: dDur, qlrResChanges_delta: (rs.at(-1)?.qlrResChanges ?? 0) - (rs[0]?.qlrResChanges ?? 0), encoderImplementation: [...new Set(rs.map((o) => o.encoderImplementation).filter(Boolean))], enc };
+    perRid[rid] = { n: rs.length, w_med: med(rs.map((o) => o.w)), h_med: med(rs.map((o) => o.h)), fps_med: r1(med(rs.map((o) => o.fps))), kbps_med: r1(med(kbps)), qlr_counts: qc, ...qlr, encoderImplementation: [...new Set(rs.map((o) => o.encoderImplementation).filter(Boolean))], enc };
   }
   // capture side (media-source, video): one block per source; NOT CAPTURED if the browser exposed none
   const srcSum = {};
