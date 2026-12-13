@@ -31,7 +31,7 @@ import { join, dirname } from "node:path";
 import { tmpdir, cpus } from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { delta, summarizeCounters } from "./ab-counters.mjs";
+import { delta, intervals, summarizeCounters } from "./ab-counters.mjs";
 import { chromium } from "playwright-core";
 
 const __dir = dirname(fileURLToPath(import.meta.url));
@@ -181,7 +181,7 @@ if (IDLE_S > 0) {
 const OUT_CSV = join(OUT_DIR, "outbound-rid-series.csv");
 const IN_CSV = join(OUT_DIR, "inbound-series.csv");
 const TIMES_CSV = join(OUT_DIR, "conditions-timestamps.csv");
-appendFileSync(OUT_CSV, row(["cond", "t_rel_s", "at_paris", "rid", "ssrc", "w", "h", "fps", "bytesSent", "framesSent", "active", "qlr", "qlrDur_none", "qlrDur_cpu", "qlrDur_bandwidth", "qlrDur_other", "qlrResChanges", "encoderImplementation", "powerEfficientEncoder", "scalabilityMode", "targetBitrate", "codec", "src_fps", "src_frames", "src_w", "src_h", "framesEncoded", "totalEncodeTime", "keyFramesEncoded"]));
+appendFileSync(OUT_CSV, row(["cond", "t_rel_s", "at_paris", "rid", "ssrc", "w", "h", "fps", "bytesSent", "framesSent", "active", "qlr", "qlrDur_none", "qlrDur_cpu", "qlrDur_bandwidth", "qlrDur_other", "qlrResChanges", "encoderImplementation", "powerEfficientEncoder", "scalabilityMode", "targetBitrate", "codec", "src_fps", "src_frames", "src_w", "src_h", "framesEncoded", "totalEncodeTime", "keyFramesEncoded", "pc", "report_id", "tick", "source_id"]));
 appendFileSync(IN_CSV, row(["cond", "t_rel_s", "at_paris", "sub", "pin", "kind", "ssrc", "w", "h", "fps", "bytesReceived", "packetsLost", "jitter", "freezeCount", "totalFreezesDuration", "decoderImplementation"]));
 // media-source (capture side, before the encoder): fps/frames = what the cam/captureStream delivered to WebRTC.
 // src_fps_frames = d(frames)/d(timestamp) between consecutive samples of the same source (independent of the
@@ -228,7 +228,7 @@ async function stats(page) {
         if (s.type === "media-source" && s.kind === "video") src.push({
           id: `pc${pci}:${s.id}`, trackIdentifier: s.trackIdentifier ?? null, fps: s.framesPerSecond ?? null,
           frames: s.frames ?? null, w: s.width ?? null, h: s.height ?? null, ts: s.timestamp });
-        if (s.type === "outbound-rtp" && s.kind === "video") out.push({ srcId: s.mediaSourceId ? `pc${pci}:${s.mediaSourceId}` : null,
+        if (s.type === "outbound-rtp" && s.kind === "video") out.push({ pc: pci, reportId: s.id, srcId: s.mediaSourceId ? `pc${pci}:${s.mediaSourceId}` : null,
           rid: s.rid ?? null, ssrc: s.ssrc, w: s.frameWidth ?? null, h: s.frameHeight ?? null, fps: s.framesPerSecond ?? null,
           bytesSent: s.bytesSent, framesSent: s.framesSent, active: s.active ?? null, qlr: s.qualityLimitationReason ?? null,
           qlrDurations: s.qualityLimitationDurations ?? null, qlrResChanges: s.qualityLimitationResolutionChanges ?? null,
@@ -393,8 +393,8 @@ for (const c of CONDS) {
       for (const o of ps.out) {
         const d = o.qlrDurations ?? {};
         const m = o.srcId ? srcById.get(o.srcId) : (srcById.size === 1 ? [...srcById.values()][0] : null);
-        series.out.push({ tr, ...o, srcFps: m?.fps ?? null, srcFpsFrames: m?.fpsFrames ?? null });
-        appendFileSync(OUT_CSV, row([c.name, tr, at, o.rid, o.ssrc, o.w, o.h, o.fps, o.bytesSent, o.framesSent, o.active, o.qlr, d.none, d.cpu, d.bandwidth, d.other, o.qlrResChanges, o.encoderImplementation, o.powerEfficientEncoder, o.scalabilityMode, o.targetBitrate, o.codec, m?.fps, m?.frames, m?.w, m?.h, o.framesEncoded, o.totalEncodeTime, o.keyFramesEncoded]));
+        series.out.push({ tr, tick, ...o, srcFps: m?.fps ?? null, srcFpsFrames: m?.fpsFrames ?? null });
+        appendFileSync(OUT_CSV, row([c.name, tr, at, o.rid, o.ssrc, o.w, o.h, o.fps, o.bytesSent, o.framesSent, o.active, o.qlr, d.none, d.cpu, d.bandwidth, d.other, o.qlrResChanges, o.encoderImplementation, o.powerEfficientEncoder, o.scalabilityMode, o.targetBitrate, o.codec, m?.fps, m?.frames, m?.w, m?.h, o.framesEncoded, o.totalEncodeTime, o.keyFramesEncoded, o.pc, o.reportId, tick, m?.id]));
       }
       for (const s of subs) {
         const ss = await stats(s.pg).catch(() => ({ inn: [] }));
@@ -455,9 +455,10 @@ for (const c of CONDS) {
   for (const rid of rids) {
     const rs = series.out.filter((o) => (o.rid ?? "single") === rid);
     const kbps = [];
-    const { keyFrames_delta, ...qlr } = summarizeCounters(rs);
-    for (let i = 1; i < rs.length; i++) {
-      const dt = (rs[i].ts - rs[i - 1].ts) / 1000, bytes = delta(rs[i - 1], rs[i], "bytesSent");
+    const spans = intervals(rs), pairs = spans.flatMap(s => s.pairs);
+    const { keyFrames_delta, ...qlr } = summarizeCounters(rs, spans);
+    for (const [a, b] of pairs) {
+      const dt = (b.ts - a.ts) / 1000, bytes = delta(a, b, "bytesSent");
       if (dt > 0 && bytes !== null) kbps.push((bytes * 8) / dt / 1000);
     }
     const qc = {}; for (const o of rs) qc[o.qlr ?? "null"] = (qc[o.qlr ?? "null"] ?? 0) + 1;
@@ -465,8 +466,8 @@ for (const c of CONDS) {
     // ref = min(src fps, layer cap): livekit-client 2.9.1 presets cap h180/h360 at 20 fps, top layer at 30 fps.
     const topRid = c.L === 2 ? "h" : "f", cap = rid === topRid || rid === "single" ? 30 : 20;
     const encFps = [], encMs = [], srcRef = [], skips = [];
-    for (let i = 1; i < rs.length; i++) {
-      const a = rs[i - 1], b = rs[i], dt = (b.ts - a.ts) / 1000;
+    for (const [a, b] of pairs) {
+      const dt = (b.ts - a.ts) / 1000;
       const df = delta(a, b, "framesEncoded"), elapsed = delta(a, b, "totalEncodeTime");
       if (!(dt > 0) || df === null) continue;
       const ef = df / dt; encFps.push(ef);

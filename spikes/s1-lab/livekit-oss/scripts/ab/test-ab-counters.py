@@ -24,6 +24,7 @@ def write_csv(root, name, rows):
 
 
 def analyze(rows):
+    identified = any("pc" in r or "reportId" in r or "tick" in r for r in rows)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         write_csv(root, "conditions-timestamps.csv", [
@@ -32,10 +33,12 @@ def analyze(rows):
         write_csv(root, "outbound-rid-series.csv", [
             dict(cond="test", rid="f", w=1280, h=720, fps=30, qlr="none", encoderImplementation="",
                  ssrc=r["ssrc"], t_rel_s=r["tr"], framesSent=r["framesEncoded"], framesEncoded=r["framesEncoded"],
-                 qlrResChanges=r["qlrResChanges"], **{"qlrDur_" + k: r["qlrDurations"].get(k) for k in KEYS})
+                 qlrResChanges=r["qlrResChanges"], keyFramesEncoded=r["keyFramesEncoded"],
+                 **(dict(pc=r.get("pc"), report_id=r.get("reportId"), tick=r.get("tick"), source_id=r.get("srcId")) if identified else {}),
+                 **{"qlrDur_" + k: r["qlrDurations"].get(k) for k in KEYS})
             for r in rows])
         write_csv(root, "media-source-series.csv", [
-            dict(cond="test", source_id="src", t_rel_s=r["tr"], src_fps=30, src_fps_frames=30, src_w=1280, src_h=720)
+            dict(cond="test", source_id=r.get("srcId", "src"), t_rel_s=r["tr"], src_fps=30, src_fps_frames=30, src_w=1280, src_h=720)
             for r in rows])
         subprocess.run([sys.executable, HERE / "analyze-ab.py", root], check=True, stdout=subprocess.DEVNULL)
         return json.loads((root / "AB-ANALYSIS.json").read_text())["test"]
@@ -51,10 +54,82 @@ class Counters(unittest.TestCase):
         """
         node = json.loads(subprocess.check_output(
             ["node", "--input-type=module", "-e", script], cwd=HERE, input=json.dumps(rows), text=True))
-        for key in ("qlrDurations_delta_s", "qlrDurations_observed_s", "qlrDurations_unknown_s", "qlrResChanges_delta"):
+        for key in ("qlrDurations_delta_s", "qlrDurations_observed_s", "qlrDurations_unknown_s", "qlrResChanges_delta",
+                    "qlrDurations_observed_stream_s", "qlrDurations_unknown_stream_s", "keyFrames_delta"):
             self.assertEqual(result[key], node[key])
-        self.assertEqual(node["keyFrames_delta"], result["qlrResChanges_delta"])
         return result
+
+    @staticmethod
+    def concurrent():
+        # One RID and SSRC reused on different peer connections. Change order each poll.
+        rows = []
+        for tick in range(3):
+            t = tick * 2
+            a = dict(sample(t, 11, t, 0, t * 30), pc=1, reportId="same", tick=tick, srcId="pc1:s")
+            b = dict(sample(t, 11, 0, t, t * 30), pc=2, reportId="same", tick=tick, srcId="pc2:s")
+            rows.extend([b, a] if tick == 1 else [a, b])
+        return rows
+
+    def test_parallel_reports_are_not_wall_time(self):
+        for same_pc in (True, False):
+            rows = self.concurrent()
+            if same_pc:
+                for r in rows:
+                    if r["pc"] == 2: r.update(pc=1, reportId="other")
+            result = self.compare(rows)
+            self.assertEqual(result["qlrDurations_delta_s"], dict(none=4, cpu=4, bandwidth=0, other=0))
+            self.assertEqual(result["qlrDurations_observed_s"], 4)
+            self.assertEqual(result["qlrDurations_observed_stream_s"], 8)
+            self.assertEqual(result["qlrDurations_unknown_stream_s"], 0)
+            self.assertEqual(result["qlrResChanges_delta"], 4)
+            self.assertEqual(result["keyFrames_delta"], 4)
+            self.assertEqual(result["capture_src"]["encoder_vs_src"]["f"]["enc_fps_min"], 30)
+
+    def test_fixed_order_with_different_ssrcs(self):
+        rows = sorted(self.concurrent(), key=lambda r: (r["tr"], r["pc"]))
+        for r in rows:
+            if r["pc"] == 2: r["ssrc"] = 22
+        result = self.compare(rows)
+        self.assertEqual(result["qlrDurations_observed_s"], 4)
+        self.assertEqual(result["qlrDurations_unknown_s"], 0)
+        self.assertEqual(result["qlrDurations_observed_stream_s"], 8)
+        self.assertEqual(result["qlrDurations_delta_s"], dict(none=4, cpu=4, bandwidth=0, other=0))
+        self.assertEqual(result["keyFrames_delta"], 4)
+        self.assertEqual(result["qlrResChanges_delta"], 4)
+
+    def test_bad_interval_on_a_preserves_b(self):
+        for case in ("missing", "no-id", "duplicate", "changed-ssrc", "missing-counter", "reset"):
+            with self.subTest(case=case):
+                rows = self.concurrent()
+                a = rows[3]
+                if case == "missing": rows.remove(a)
+                if case == "no-id": a["reportId"] = None
+                if case == "duplicate": rows.insert(3, a.copy())
+                if case == "changed-ssrc": a["ssrc"] = 44
+                if case == "missing-counter": a["qlrDurations"]["none"] = None
+                if case == "reset": rows[-2]["qlrDurations"]["none"] = 0
+                result = self.compare(rows)
+                self.assertEqual(result["qlrDurations_delta_s"]["cpu"], 4)
+                self.assertEqual(result["qlrDurations_delta_s"]["none"], 2 if case == "reset" else 0)
+                self.assertEqual(result["qlrDurations_unknown_stream_s"], 8 if case == "duplicate" else 2 if case == "reset" else 4)
+                self.assertEqual(result["qlrDurations_observed_s"], 4)
+                self.assertEqual(result["qlrDurations_unknown_s"], 0)
+                if case in ("missing", "no-id", "changed-ssrc"):
+                    self.assertEqual(result["keyFrames_delta"], 2)
+
+    def test_legacy_parallel_rows_are_ambiguous(self):
+        rows = [{k: v for k, v in r.items() if k not in ("pc", "reportId", "tick")} for r in self.concurrent()]
+        result = self.compare(rows)
+        self.assertEqual(result["qlrDurations_unknown_s"], 4)
+        self.assertEqual(result["qlrDurations_observed_stream_s"], 0)
+        self.assertIsNone(result["keyFrames_delta"])
+
+    def test_skipped_poll_does_not_bridge(self):
+        rows = self.concurrent()
+        result = self.compare(rows[:2] + rows[-2:])
+        self.assertEqual(result["qlrDurations_unknown_s"], 4)
+        self.assertEqual(result["qlrDurations_unknown_stream_s"], 8)
+        self.assertIsNone(result["qlrResChanges_delta"])
 
     def test_ssrc_replacement(self):
         rows = [sample(0, 1, 17, 12, 600), sample(2, 1, 19, 12, 660),
