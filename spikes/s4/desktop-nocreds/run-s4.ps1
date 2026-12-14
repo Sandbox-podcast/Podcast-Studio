@@ -1,3 +1,4 @@
+#requires -Version 7.0
 <#
  S4 desktop-ai launcher (credential-free). Starts server-nocreds.mjs + a SEPARATE headless Edge
  (own temp profile, fake camera/mic), waits for the autorun page, then kills ONLY the PIDs it started
@@ -26,20 +27,22 @@ $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot
 # $node / $edge = the -Node / -Edge parameters (PowerShell names are case-insensitive)
 $out = Join-Path $dir 'out'; New-Item -ItemType Directory -Force -Path $out | Out-Null
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$runId = [guid]::NewGuid().ToString('N')
+$stamp = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-$runId"
+$stopFile = Join-Path $out "stop-$runId.txt"
 $pidFile = Join-Path $dir 'pids.json'
 if ($TimeoutSec -le 0) { $TimeoutSec = if ($Mode -eq 'smoke') { 30 } else { $Dur + 180 } }
 
 function Log($m) { Write-Output ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $m) }
 $srvScript = Join-Path $dir 'server-nocreds.mjs'
-function OurProcs($prof) {
-  # ONLY: Edge processes whose command line carries our unique temp profile path, and node running THIS work dir's server script.
-  @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='node.exe'" |
-    Where-Object { $_.CommandLine -and ($_.CommandLine.Contains($prof) -or $_.CommandLine.Contains($srvScript)) })
+function Check-Stop {
+  if (-not (Test-Path -LiteralPath $stopFile)) { return }
+  $script:abortUpload = $Mode -eq 'record' -and (Get-Content -LiteralPath $stopFile -Raw) -eq 'abort'
+  throw 'Stopped at operator request.'
 }
 
 foreach ($f in @($VideoFile, $AudioFile)) { if ($f -and -not (Test-Path -LiteralPath $f)) { throw "media file not found: $f" } }
-if (Test-Path $pidFile) { throw "pids.json exists (previous run not cleaned?) - run .\abort-s4.ps1 first" }
+if (Test-Path -LiteralPath $pidFile) { throw 'pids.json exists; inspect the active or interrupted run before starting another.' }
 if (Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue) { throw "port $Port already in use" }
 
 $urls = Join-Path $dir 'urls.json'
@@ -52,25 +55,28 @@ if ($Mode -eq 'record') {
   $need = [datetimeoffset]::Now.AddSeconds($Dur + 300)
   if ($exp -lt $need) { throw "presigned URLs expire at $exp (< now+dur+5min); regenerate on box" }
   Log "record key=$($u.key) uploadId=$($u.uploadId.Substring(0,12))... expires=$exp"
-  $env:S4_URLS = $urls
-} else {
-  $env:S4_URLS = Join-Path $dir '__no_urls_smoke__.json'   # guarantees smoke mode = no MinIO writes
 }
-$env:S4_PORT = "$Port"
-$env:PROXY_PARTS = if ($ProxyParts) { '1' } else { '0' }
-
-$edgeBefore = @(Get-Process msedge -ErrorAction SilentlyContinue).Count
-$prof = Join-Path $env:TEMP "s4-edge-profile-$stamp"
-$script:serverPid = $null; $edgeProc = $null
+$oldUrls, $oldPort, $oldProxy = $env:S4_URLS, $env:S4_PORT, $env:PROXY_PARTS
+$prof = Join-Path $env:TEMP "s4-edge-profile-$runId"
+$srv = $edgeProc = $null
+$script:abortUpload = $false
 $t0 = Get-Date
+# Claim this working directory before starting anything; never replace another run's lock.
+$lock = [IO.File]::Open($pidFile, 'CreateNew', 'Write', 'None')
 try {
+  try {
+    $meta = @{ runner = $PID; runId = $runId; mode = $Mode; port = $Port; startedAt = $t0.ToString('o') }
+    $lock.Write([Text.Encoding]::UTF8.GetBytes(($meta | ConvertTo-Json)))
+  } finally { $lock.Dispose() }
+  $env:S4_URLS = if ($Mode -eq 'record') { $urls } else { 'smoke-only' }
+  $env:S4_PORT = "$Port"
+  $env:PROXY_PARTS = if ($ProxyParts) { '1' } else { '0' }
   $srv = Start-Process -FilePath $node -ArgumentList "`"$srvScript`"" -WorkingDirectory $dir -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $out "server-$Mode-$stamp.log") -RedirectStandardError (Join-Path $out "server-$Mode-$stamp.err")
-  $script:serverPid = $srv.Id
-  @{ runner = $PID; server = $srv.Id; edge = $null; profile = $prof; mode = $Mode; port = $Port; startedAt = (Get-Date -Format o) } | ConvertTo-Json | Set-Content $pidFile
   $ok = $false
-  for ($i = 0; $i -lt 50; $i++) { try { $h = Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 2; $ok = $true; break } catch { Start-Sleep -Milliseconds 200 } }
+  for ($i = 0; $i -lt 50; $i++) { Check-Stop; try { $h = Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 2; $ok = $true; break } catch { Start-Sleep -Milliseconds 200 } }
   if (-not $ok) { throw 'server health timeout' }
+  if ($srv.HasExited -or $h.pid -ne $srv.Id -or ($Mode -eq 'smoke' -and $h.mode -ne 'smoke')) { throw 'Unexpected S4 server' }
   if (-not $h.recorderJs) { throw 'server cannot find recorder.js (copy dropin/public/recorder.js to public\ or set S4_RECORDER_JS)' }
   Log "server pid=$($srv.Id) mode=$($h.mode) proxyParts=$($h.proxyParts) recorderJs=$($h.recorderJs)"
 
@@ -85,14 +91,15 @@ try {
   $edgeArgs += $page
   Log ("fake media: video={0} audio={1}" -f ($(if ($VideoFile) { $VideoFile } else { 'chromium-pattern' })), ($(if ($AudioFile) { $AudioFile } else { 'chromium-beep' })))
   $edgeProc = Start-Process -FilePath $edge -ArgumentList $edgeArgs -PassThru -WindowStyle Hidden
-  @{ runner = $PID; server = $srv.Id; edge = $edgeProc.Id; profile = $prof; mode = $Mode; port = $Port; startedAt = (Get-Date -Format o) } | ConvertTo-Json | Set-Content $pidFile
   Log "edge pid=$($edgeProc.Id) profile=$prof"
   Log "page $page"
 
   $deadline = (Get-Date).AddSeconds($TimeoutSec); $lastMsg = ''
   $st = $null
   while ((Get-Date) -lt $deadline) {
-    Start-Sleep -Seconds 2
+    Check-Stop
+    Start-Sleep -Milliseconds 250
+    if ((Get-Date) -ge $deadline) { break }
     try { $st = Invoke-RestMethod "http://127.0.0.1:$Port/api/autorun/state" -TimeoutSec 3 } catch { continue }
     if ($st.autorun.lastLog -and $st.autorun.lastLog.t -ne $lastMsg) {
       $lastMsg = $st.autorun.lastLog.t
@@ -100,21 +107,56 @@ try {
     }
     if ($st.autorun.done) { break }
   }
-  if (-not $st -or -not $st.autorun.done) { Log "TIMEOUT after $TimeoutSec s (autorun not done)" }
-  else { Log ("done ok={0} elapsed={1:N1}s" -f $st.autorun.summary.ok, ((Get-Date) - $t0).TotalSeconds) }
+  Check-Stop
+  if (-not $st.autorun.done) { throw "TIMEOUT after $TimeoutSec s (autorun not done)" }
+  $summary = $st.autorun.summary
+  if ($summary.mode -cne $Mode -or $summary.ok -isnot [bool] -or -not $summary.ok -or $summary.pageErrors.Count) {
+    throw 'S4 autorun failed. Check this run in out/ before retrying.'
+  }
+  Log ("done ok=True elapsed={0:N1}s" -f ((Get-Date) - $t0).TotalSeconds)
+  $summary | ConvertTo-Json -Depth 12
 }
 finally {
-  $victims = OurProcs $prof
-  foreach ($p in $victims) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch {} }
-  if ($edgeProc) { try { Stop-Process -Id $edgeProc.Id -Force -ErrorAction SilentlyContinue } catch {} }
-  if ($script:serverPid) { try { Stop-Process -Id $script:serverPid -Force -ErrorAction SilentlyContinue } catch {} }
-  Start-Sleep -Milliseconds 800
-  for ($i = 0; $i -lt 10 -and (Test-Path $prof); $i++) { try { Remove-Item -Recurse -Force $prof -ErrorAction Stop } catch { Start-Sleep -Milliseconds 500 } }
-  $left = OurProcs $prof
-  $edgeAfter = @(Get-Process msedge -ErrorAction SilentlyContinue).Count
-  Log ("cleanup: killed={0} remaining_ours={1} profile_exists={2} msedge_total before={3} after={4}" -f $victims.Count, $left.Count, (Test-Path $prof), $edgeBefore, $edgeAfter)
-  if ($left.Count -eq 0 -and -not (Test-Path $prof)) { Remove-Item $pidFile -ErrorAction SilentlyContinue }
-  Remove-Item Env:S4_URLS, Env:S4_PORT, Env:PROXY_PARTS -ErrorAction SilentlyContinue
+  $env:S4_URLS, $env:S4_PORT, $env:PROXY_PARTS = $oldUrls, $oldPort, $oldProxy
+  # Stop our child handles. Edge can relaunch and return before the browser exits.
+  foreach ($child in @($edgeProc, $srv)) {
+    if ($child -and -not $child.HasExited) {
+      try { $child.Kill($true); [void]$child.WaitForExit(5000) } catch { Write-Warning 'Child cleanup incomplete' }
+    }
+  }
+  # Match only this exact, synthetic, headless run (not every s4-edge-profile-*).
+  if ($edgeProc) {
+    $restarted = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object {
+      $_.CommandLine -and $_.CommandLine.Contains($prof) -and $_.CommandLine.Contains($page) -and
+      $_.CommandLine.Contains('--headless=new') -and $_.CommandLine.Contains('--use-fake-device-for-media-stream')
+    })
+    foreach ($candidate in $restarted) {
+      $browser = Get-Process -Id $candidate.ProcessId -ErrorAction SilentlyContinue
+      if ($browser -and $browser.ProcessName -eq 'msedge' -and [math]::Abs(($browser.StartTime - $candidate.CreationDate).TotalSeconds) -lt 1) {
+        try { $browser.Kill($true); [void]$browser.WaitForExit(5000) } catch { Write-Warning 'Browser cleanup incomplete' }
+      }
+    }
+  }
+  if ($script:abortUpload) {
+    # Use the handoff read when this run started, not a possibly replaced urls.json.
+    try {
+      $r = Invoke-WebRequest -Uri $u.abort -Method Delete -TimeoutSec 10 -SkipHttpErrorCheck
+      Log "abort multipart HTTP $($r.StatusCode)"
+    } catch { Write-Warning 'Could not confirm multipart abort.' }
+  }
+  if (($srv -and -not $srv.HasExited) -or ($edgeProc -and -not $edgeProc.HasExited)) {
+    throw 'A child process is still running. Inspect pids.json before retrying.'
+  }
+  for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $prof); $i++) {
+    $profileDir = Get-Item -LiteralPath $prof -Force
+    if ($profileDir.FullName -ne [IO.Path]::GetFullPath($prof) -or $profileDir.Name -ne "s4-edge-profile-$runId" -or
+        $profileDir.Parent.FullName -ne (Get-Item -LiteralPath $env:TEMP).FullName -or
+        ($profileDir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw 'Refusing to remove an unexpected profile directory.'
+    }
+    try { Remove-Item -LiteralPath $profileDir.FullName -Recurse -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 500 }
+  }
+  if (Test-Path -LiteralPath $prof) { throw 'Temporary Edge profile remains; inspect pids.json.' }
+  Remove-Item -LiteralPath $stopFile -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $pidFile -ErrorAction SilentlyContinue
 }
-$sum = Join-Path $out "autorun-$Mode.json"
-if (Test-Path $sum) { Get-Content $sum -Raw }

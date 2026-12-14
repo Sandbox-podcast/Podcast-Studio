@@ -113,7 +113,9 @@
           parts: res.parts.map((p) => ({ n: p.partNumber, size: p.size, status: p.status, ms: p.uploadMs && Math.round(p.uploadMs), attempts: p.attempts })),
           exportResults: exp,
         });
-        out.ok = !!res.completeOk && res.integrity?.localBytes === res.integrity?.remoteContentLength;
+        out.ok = !!res.completeOk && res.integrity?.localBytes > 0 &&
+          res.integrity.localBytes === res.integrity.remoteContentLength &&
+          exp?.ok === true && Number.isInteger(exp.bucketPut) && exp.bucketPut >= 200 && exp.bucketPut < 300;
       } catch (e) { out.error = String(e.message || e); }
       try { stream?.getTracks().forEach((t) => t.stop()); } catch (_) {}
       out.pageErrors = pageErrors;
@@ -124,6 +126,7 @@
       statusEl.textContent = 'running:' + mode;
       log('autorun start', { mode, dur, href: location.href });
       const out = mode === 'record' ? await record() : await smoke();
+      if (pageErrors.length) out.ok = false;
       statusEl.textContent = 'done:' + (out.ok ? 'ok' : 'fail');
       await post('/api/autorun/done', out);
     })();

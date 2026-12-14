@@ -25,7 +25,7 @@ const RECORDER_JS = [path.join(__dirname, 'public', 'recorder.js'), process.env.
   path.join(__dirname, '..', 'dropin', 'public', 'recorder.js')].find((f) => f && fs.existsSync(f)) || null;
 fs.mkdirSync(OUT, { recursive: true });
 
-const U = fs.existsSync(URLS_FILE) ? JSON.parse(fs.readFileSync(URLS_FILE, 'utf8')) : null;
+const U = URLS_FILE !== 'smoke-only' && fs.existsSync(URLS_FILE) ? JSON.parse(fs.readFileSync(URLS_FILE, 'utf8')) : null;
 const state = { startedAt: new Date().toISOString(), mode: U ? 'upload' : 'smoke', proxyParts: PROXY_PARTS,
   creates: 0, partsPresigned: [], listCalls: 0, completed: null, aborted: false, resultsWritten: null,
   autorun: { done: false, summary: null, lastLog: null } };
@@ -82,7 +82,7 @@ async function listParts() {
 async function handleApi(req, res, url) {
   const p = url.pathname;
   if (p === '/api/health' && req.method === 'GET') {
-    return json(res, 200, { ok: true, mode: state.mode, proxyParts: PROXY_PARTS, recorderJs: RECORDER_JS, endpoint: U?.endpoint || null,
+    return json(res, 200, { ok: true, pid: process.pid, mode: state.mode, proxyParts: PROXY_PARTS, recorderJs: RECORDER_JS, endpoint: U?.endpoint || null,
       bucket: U?.bucket || null, key: U?.key || null, expiresAt: U?.expiresAt || null, partsMax: U?.partsMax || null });
   }
   if (p === '/api/multipart/create' && req.method === 'POST') {
@@ -120,7 +120,11 @@ async function handleApi(req, res, url) {
     const text = await r.text();
     if (!r.ok || /<Error>/.test(text)) { sev('complete-failed', { status: r.status, body: text.slice(0, 500) }); return json(res, 502, { error: `Complete HTTP ${r.status}: ${text.slice(0, 300)}` }); }
     const h = await fetch(U.head, { method: 'HEAD' });
-    const out = { ok: true, key, contentLength: Number(h.headers.get('content-length')), etag: h.headers.get('etag'), headStatus: h.status, parts: (parts || []).length };
+    const size = Number(h.headers.get('content-length'));
+    if (!h.ok || !Number.isSafeInteger(size) || size <= 0) {
+      return json(res, 502, { error: 'Completed object could not be verified' });
+    }
+    const out = { ok: true, key, contentLength: size, etag: h.headers.get('etag'), headStatus: h.status, parts: (parts || []).length };
     state.completed = out;
     sev('complete', out);
     return json(res, 200, out);
@@ -162,9 +166,13 @@ async function handleApi(req, res, url) {
   }
   if (p === '/api/autorun/done' && req.method === 'POST') {
     const body = await readBody(req);
+    if (body.mode !== (U ? 'record' : 'smoke') || typeof body.ok !== 'boolean') {
+      return json(res, 400, { error: 'Invalid autorun result' });
+    }
+    if (state.autorun.done) return json(res, 409, { error: 'Run already finished' });
+    fs.writeFileSync(path.join(OUT, `autorun-${body.mode}.json`), JSON.stringify(body, null, 2));
     state.autorun.done = true;
     state.autorun.summary = body;
-    fs.writeFileSync(path.join(OUT, `autorun-${body.mode || 'unknown'}.json`), JSON.stringify(body, null, 2));
     sev('autorun-done', { mode: body.mode, ok: body.ok });
     return json(res, 200, { ok: true });
   }
