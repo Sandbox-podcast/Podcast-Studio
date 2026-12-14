@@ -2,21 +2,36 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>S4 drop-in v2 dual harness</title>
+  <link rel="stylesheet" href="./recording-alerts.css" />
   <style>
-    body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 16px; }
-    canvas { background: #000; border: 1px solid #444; display: block; }
+    body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 16px auto; max-width: 80rem; padding-inline: 1rem; }
+    canvas { background: #000; border: 1px solid #444; display: block; width: 100%; height: auto; box-sizing: border-box; }
     #status { margin-top: 8px; color: #8f8; }
     #log { white-space: pre-wrap; font: 12px monospace; background: #1a1a1a; padding: 8px; max-height: 280px; overflow: auto; }
   </style>
 </head>
 <body>
-  <h1>Fake Vision harness v2 (dual session)</h1>
+  <h1>Recording preview</h1>
+  <aside id="s4-guest"></aside>
+  <a id="s4-open" target="_blank" rel="noopener" hidden></a>
   <canvas id="cv" width="1280" height="720"></canvas>
-  <div id="status">idle</div>
-  <div id="log"></div>
+  <section id="s4-timeline"></section>
+  <details>
+    <summary>Lab diagnostics</summary>
+    <div id="status">idle</div>
+    <div id="log"></div>
+  </details>
   <script src="http://127.0.0.1:3320/s4-recorder.js"></script>
-  <script>
+  <script type="module">
+    import { controlTimeline, guestNotice, pairLabViews } from './recording-alerts.js';
+    const locale = new URLSearchParams(location.search).get('lang') || navigator.language;
+    const fr = /^fr\b/i.test(locale);
+    document.documentElement.lang = fr ? 'fr' : 'en';
+    document.title = document.querySelector('h1').textContent = fr ? 'Aperçu de la prise' : 'Recording preview';
+    document.querySelector('summary').textContent = fr ? 'Diagnostic du banc de test' : 'Lab diagnostics';
+    const notice = guestNotice(document.getElementById('s4-guest'), { locale });
     const canvas = document.getElementById('cv');
     const ctx = canvas.getContext('2d', { alpha: false });
     const statusEl = document.getElementById('status');
@@ -96,33 +111,62 @@
         ]);
 
         const gapEvents = [];
-        const onGap = (g) => { gapEvents.push(g); log('onGap', g); };
+        const takeId = crypto.randomUUID();
+        const timeline = controlTimeline(document.getElementById('s4-timeline'), {
+          takeId, durationMs: durationSec * 1000, locale,
+        });
+        let pair;
+        const onGap = (g) => { gapEvents.push(g); pair?.onGap(g); log('onGap', g); };
 
         const rawH = await window.S4Recorder.startSession({
           stream: rawStream, label: 'raw', apiBase: 'http://127.0.0.1:3320',
           participant: 'dropin-box', durationSec, partMiB: 5, timeslice: 1000,
           vBitrate: 2500000, onGap, opfs: true,
         });
-        const matH = await window.S4Recorder.startSession({
-          stream: mattedStream, label: 'matted', apiBase: 'http://127.0.0.1:3320',
-          participant: 'dropin-box', durationSec, partMiB: 5, timeslice: 1000,
-          vBitrate: 2500000, onGap, opfs: true,
-        });
-        log('sessions started', { raw: rawH.id, matted: matH.id });
-
-        // Force ~pauseMs canvas freeze mid-take (simulates background-tab rAF pause on matted only)
-        await new Promise((r) => setTimeout(r, pauseAtSec * 1000));
-        await this.pauseCanvasDrawing(pauseMs);
-        // Simulate visibilitychange if page allows (Playwright can also hide)
+        notice.start();
+        let matH, rawRes, matRes;
         try {
-          Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
-          document.dispatchEvent(new Event('visibilitychange'));
-          await new Promise((r) => setTimeout(r, 50));
-          Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
-          document.dispatchEvent(new Event('visibilitychange'));
-        } catch (e) { log('visibility sim skipped', String(e)); }
+          pair = pairLabViews({
+            link: document.getElementById('s4-open'), takeId, durationMs: durationSec * 1000, locale,
+            receive: timeline.receive, history: gapEvents,
+          });
+          gapEvents.forEach(pair.onGap);
+          matH = await window.S4Recorder.startSession({
+            stream: mattedStream, label: 'matted', apiBase: 'http://127.0.0.1:3320',
+            participant: 'dropin-box', durationSec, partMiB: 5, timeslice: 1000,
+            vBitrate: 2500000, onGap, opfs: true,
+          });
+          // Upload can outlive the camera. Do not flag hidden time after capture.
+          const captures = [rawH, matH].map(h => h.captureStopped ?? h.done);
+          Promise.all(captures).then(() => { notice.stop(); pair.close(); });
+          log('sessions started', { raw: rawH.id, matted: matH.id });
 
-        const [rawRes, matRes] = await Promise.all([rawH.done, matH.done]);
+          // Force ~pauseMs canvas freeze mid-take (simulates background-tab rAF pause on matted only)
+          await new Promise((r) => setTimeout(r, pauseAtSec * 1000));
+          await this.pauseCanvasDrawing(pauseMs);
+          // Simulate visibilitychange if page allows (Playwright can also hide)
+          const original = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+          try {
+            Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+            document.dispatchEvent(new Event('visibilitychange'));
+            await new Promise((r) => setTimeout(r, 50));
+            Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+            document.dispatchEvent(new Event('visibilitychange'));
+          } catch (e) { log('visibility sim skipped', String(e)); }
+          finally {
+            if (original) Object.defineProperty(document, 'visibilityState', original);
+            else delete document.visibilityState;
+            document.dispatchEvent(new Event('visibilitychange'));
+          }
+
+          [rawRes, matRes] = await Promise.all([rawH.done, matH.done]);
+        } catch (error) {
+          rawH.stop();
+          matH?.stop();
+          pair?.close();
+          notice.stop();
+          throw error;
+        }
         let rawExport = null, matExport = null;
         try { rawExport = await rawH.exportResults(); } catch (e) { log('raw export fail', String(e)); }
         try { matExport = await matH.exportResults(); } catch (e) { log('mat export fail', String(e)); }
@@ -134,6 +178,7 @@
         };
       },
       stop() {
+        notice.stop();
         cancelAnimationFrame(raf); cancelAnimationFrame(rawRaf);
         try { osc.stop(); } catch (_) {}
         try { lfo.stop(); } catch (_) {}

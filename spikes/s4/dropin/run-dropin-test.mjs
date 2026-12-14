@@ -49,7 +49,8 @@ function serveHarness(port) {
     const file = path.join(root, rel);
     if (!file.startsWith(root) || !fs.existsSync(file)) { res.writeHead(404); return res.end('not found'); }
     const ext = path.extname(file);
-    const mime = ext === '.html' ? 'text/html; charset=utf-8' : 'application/octet-stream';
+    const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8' }[ext] || 'application/octet-stream';
     res.writeHead(200, { 'Content-Type': mime });
     fs.createReadStream(file).pipe(res);
   });
