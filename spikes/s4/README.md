@@ -21,3 +21,30 @@ Loïc decision (2026-10-05): **POC storage locked** to self-hosted **`pgsty/mini
 | [`../S4-webcodecs.md`](../S4-webcodecs.md) | WebCodecs spike summary (parallel track) |
 
 Canonical protocol: [`../S4-protocol-prep.md`](../S4-protocol-prep.md).
+
+## Local voice A/B check (#15)
+
+Use the original S4 recordings and their matching results JSON outside the
+repository. Use the same microphone, distance and spoken passage for two
+60-second takes: A with browser defaults, B with echo cancellation, noise
+suppression and automatic gain control disabled. Mark the first clap in both
+tracks on a shared timeline, within the first five seconds. Replace the example
+audio and video times below (milliseconds, in that order).
+
+```sh
+python tools/voice_ab.py --a A.webm A.results.json 1024 1060 --b B.webm B.results.json 1030 1020
+```
+
+Requires Python 3, NumPy and FFmpeg (`ffmpeg` and `ffprobe` on PATH).
+Run `python tools/test_voice_ab.py` for the synthetic test (libvpx and libopus).
+Only share the numeric summary, never filenames, audio, video or raw results.
+
+- Exit 0: two comparable inputs and both manual clap deltas within 100 ms.
+  Exit 1: a clap exceeds 100 ms. Exit 2: unusable input, including a settings
+  mismatch or absent effective flags. No settings are inferred from the request.
+- Each RMS window is one full second from the first audio sample, including
+  both channels when applicable. Drift compares median RMS over seconds 5–10
+  with the last five full seconds before the final full second. Negative means
+  quieter. A pause can look like a drop: review the series and repeat the take
+  before deciding on processing. This tool neither proves a cause nor changes
+  the recorder.
