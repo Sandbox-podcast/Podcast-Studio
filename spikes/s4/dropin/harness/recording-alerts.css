@@ -1,0 +1,48 @@
+#s4-guest, #s4-timeline {
+  color: #f3f5f7; font: 1rem/1.45 system-ui, sans-serif; font-variant-numeric: tabular-nums;
+}
+#s4-guest { position: sticky; top: 0; z-index: 1; background: #111; }
+#s4-guest > div:not([hidden]) {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .35rem 1rem; padding: .8rem 1rem;
+}
+#s4-guest [role=status] { border-left: 4px solid #ff656f; background: #291a1e; }
+#s4-guest strong { color: #ff9a9f; }
+#s4-guest strong::before {
+  content: ''; display: inline-block; border-radius: 50%; width: .62rem; height: .62rem;
+  margin-right: .55rem; background: #ff656f;
+}
+#s4-guest > div + div { color: #ffdfaa; background: #30271a; border-left: 4px solid #f3b35a; }
+#s4-guest p { margin: 0; flex: 1 1 20rem; }
+#s4-guest button {
+  font: inherit; color: inherit; background: transparent; padding: .4rem .8rem;
+  border: 1px solid #ac8d61; border-radius: 4px; min-height: 44px; cursor: pointer;
+}
+#s4-guest button:hover { background: #574020; }
+#s4-guest button:focus-visible { outline: 3px solid white; outline-offset: 3px; }
+#s4-timeline { margin-block: 1.25rem; }
+#s4-timeline h2 { font-size: 1.05rem; font-weight: 600; margin: 0 0 .75rem; }
+#s4-timeline .s4-axis {
+  position: relative; height: .8rem; overflow: hidden; background: #343940;
+  background-image: repeating-linear-gradient(to right, #737982 0 1px, transparent 1px 10%);
+}
+#s4-timeline .s4-axis span {
+  position: absolute; inset-block: 0; left: calc(100% * var(--start) / var(--length));
+  width: max(2px, calc(100% * var(--span) / var(--length))); background: #f3b35a;
+}
+#s4-timeline p { color: #bbc0c6; margin-bottom: 0; }
+#s4-timeline ol { list-style: none; padding: 0; margin: .4rem 0 0; }
+#s4-timeline li {
+  border-bottom: 1px solid #343940; padding-block: .6rem;
+  display: flex; flex-wrap: wrap; gap: .3rem 1.25rem; align-items: baseline;
+}
+#s4-timeline li strong { color: #ffcf84; font-size: 1.05rem; }
+#s4-timeline li span:last-child { margin-left: auto; }
+@media (max-width: 32rem) {
+  #s4-timeline li span:last-child { flex-basis: 100%; }
+}
+#s4-open:not([hidden]) {
+  display: inline-flex; min-height: 44px; align-items: center; padding-inline: .5rem;
+  color: #aedbff; text-underline-offset: .22em; font-weight: 600;
+}
+#s4-open:hover { color: white; }
+#s4-open:focus-visible { outline: 3px solid #aedbff; }

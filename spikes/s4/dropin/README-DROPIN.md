@@ -40,6 +40,8 @@ const h = await S4Recorder.startSession({
   // mimeType: 'video/webm;codecs=h264'  // optional; v2.2 honours explicit types (no silent VP8 fallback)
 });
 h.stop();
+await h.captureStopped;   // MediaRecorder stopped; the transfer may still be in progress
+await h.done;             // wait for final integrity and upload status before exporting
 h.results();              // snapshot — check results.audio / audioMissing / completeOk
 await h.exportResults();  // POST /api/results → <key>.results.json in bucket + out/
 await S4Recorder.stopAll(); // stop every session; resolves when all flushed/complete
@@ -67,6 +69,25 @@ onAudioIssue: (i) => {
 v1 still works: `S4Recorder.startRecording(opts)` / `stopRecording()` (single session, awaits completion).
 
 Gap watchdog (per session): prefers `MediaStreamTrackProcessor`, else hidden `<video>` + `requestVideoFrameCallback`. Logs gaps **> 500 ms** into `results.gaps` and calls `onGap`. Also logs `document.visibilitychange` into `results.visibility`.
+
+## Recording alerts and live review (D-09 lab)
+
+From this directory, run `npm ci`, then `npx playwright install chromium`
+(or set `S4_CHROMIUM` to a Chromium executable) and `node test-recording-alerts.mjs`.
+This runs the actual dual recorder with synthetic streams and intercepted requests.
+No webcam, microphone, credentials, API server or storage service are needed.
+
+During a dual take, open **Open control room** / **Ouvrir la régie** in the
+harness (`?lang=en` or `?lang=fr`). The guest sees how long the tab was hidden;
+that is not proof of lost frames. Only actual `onGap` callbacks produce review
+markers. Their times are relative to each recording's start. The indicator
+ends when both recordings stop, not when uploads finish.
+
+The second tab uses a per-take `BroadcastChannel` on the **same origin and browser
+profile**. It replays existing markers if reopened during the take. For a remote
+control room, bind `relayGap(takeId, send)` and `controlTimeline(...).receive` to a
+participant-specific, authenticated session transport. This lab does not implement
+that transport or validate loss in the final media.
 
 ## Dual-session take (raw + matted) — Vision
 

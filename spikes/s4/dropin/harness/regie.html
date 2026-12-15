@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Control room</title>
+  <link rel="stylesheet" href="./recording-alerts.css">
+  <style>
+    body { font: 1rem/1.45 system-ui, sans-serif; background: #111; color: #eee; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; }
+    h1 { font-size: 1.45rem; }
+  </style>
+</head>
+<body>
+  <h1></h1>
+  <p role="status"></p>
+  <section id="s4-timeline" hidden></section>
+  <script type="module">
+    import { controlTimeline } from './recording-alerts.js';
+    const params = new URLSearchParams(location.hash.slice(1));
+    const takeId = params.get('takeId');
+    const durationMs = Number(params.get('durationMs'));
+    const fr = params.get('lang') === 'fr';
+    const locale = fr ? 'fr' : 'en';
+    document.documentElement.lang = locale;
+    document.title = document.querySelector('h1').textContent = fr ? 'Régie' : 'Control room';
+    const root = document.getElementById('s4-timeline');
+    const status = document.querySelector('[role=status]');
+    status.textContent = fr ? 'En attente de la prise…' : 'Waiting for the take…';
+    const unavailable = () => {
+      status.textContent = fr ? 'Prise indisponible. Rouvrez la régie depuis l’onglet de la prise en cours.'
+        : 'Take unavailable. Reopen the control room from the active recording tab.';
+    };
+    if (!window.BroadcastChannel || !/^[0-9a-f-]{36}$/.test(takeId) || !Number.isFinite(durationMs) || durationMs < 0) {
+      unavailable();
+    } else {
+      const timeline = controlTimeline(root, { takeId, durationMs, locale });
+      const channel = new BroadcastChannel('s4-review:' + takeId);
+      const timeout = setTimeout(unavailable, 5000);
+      channel.onmessage = ({ data }) => {
+        if (data?.takeId !== takeId) return;
+        if (data.state === 'live' || data.state === 'ended') {
+          clearTimeout(timeout);
+          root.hidden = false;
+          const live = data.state === 'live';
+          status.textContent = live
+            ? (fr ? 'Enregistrement en cours' : 'Recording')
+            : (fr ? 'Prise terminée' : 'Take finished');
+          if (!live) channel.close();
+        } else timeline.receive(data);
+      };
+      channel.postMessage('join');
+      window.addEventListener('pagehide', () => channel.close(), { once: true });
+    }
+  </script>
+</body>
+</html>

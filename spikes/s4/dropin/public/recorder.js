@@ -1111,6 +1111,7 @@ class Session {
       stop: () => self.stop(),
       results: () => self.resultsSnapshot(),
       exportResults: () => self.exportResults(),
+      captureStopped: this.captureStopped,
       done: this.donePromise,
     };
   }
@@ -1282,7 +1283,8 @@ async function runSession(session) {
     results.errors.push(msg);
     ctx.log('recorder error', msg);
   };
-  const stopped = new Promise((resolve) => { recorder.onstop = () => resolve(); });
+  // The UI can stop timing tab visibility before flushing and upload finish.
+  session.captureStopped = new Promise((resolve) => { recorder.onstop = () => resolve(); });
 
   recorder.start(timeslice);
   results.recording = {
@@ -1306,7 +1308,7 @@ async function runSession(session) {
   setDisabled('btnStop', false);
   setText('status', `recording:${safeLabel}`);
 
-  await stopped;
+  await session.captureStopped;
   if (session._stopTimer) clearTimeout(session._stopTimer);
   ctx.log(`recorder stopped label=${safeLabel}; flushing…`);
   setText('status', `flushing:${safeLabel}`);
