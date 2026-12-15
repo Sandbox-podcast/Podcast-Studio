@@ -1,0 +1,12 @@
+# Local handoff URLs, IDs and outputs are not source files.
+/handoff/
+/create.json
+/urls.json
+/probe.json
+/upload-id.txt
+/pids.json
+/out/
+/public/recorder.js
+*.wav
+*.webm
+*.y4m
